@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         悄悄聊天助手 · 自动匹配女生 + AI接管聊天
 // @namespace    https://github.com/Hiweny/qiaoqiao-chat-helper
-// @version      1.0.1
+// @version      1.1.0
 // @description  悄悄/迷迷匿名聊天助手：自动匹配并跳过男生直到匹配到女生；可配置公益免费接口或任意 OpenAI 兼容接口的人设化 AI 接管聊天，支持多消息真人节奏分段发送、新消息打断重生成、上下文自动摘要、会话切换自动重置上下文。
 // @author       Hiweny
 // @match        https://www.qiaoqiao.chat/*
@@ -21,7 +21,7 @@
   // ============================================================
   // 常量与基础工具
   // ============================================================
-  const VERSION = '1.0.1';
+  const VERSION = '1.1.0';
   const FREE_URL = 'https://free-api.cnmwx.com/v1/completions';
   const API_BASE = 'https://www.mimiu.chat/api/';
   const SETTINGS_KEY = 'qqh_settings_v1';
@@ -93,14 +93,24 @@
     replyTimeoutSec: 90,
     mergeDelayMs: 1200,
     maxTypeMs: 1800,
-    segGapMin: 450,
-    segGapMax: 1400
+    segGapMin: 900,
+    segGapMax: 2200,
+    settingsVersion: 2
   };
 
   function loadSettings() {
     let saved = {};
     try { saved = JSON.parse(W.localStorage.getItem(SETTINGS_KEY) || '{}') || {}; } catch (e) { saved = {}; }
     const s = Object.assign({}, DEFAULT_SETTINGS, saved);
+    // v1 的默认条间间隔太短（450~1400），升级到 900~2200；若用户手动改过别的值则保留
+    if (!saved.settingsVersion || saved.settingsVersion < 2) {
+      if (!saved.segGapMin || Number(saved.segGapMin) === 450) s.segGapMin = 900;
+      if (!saved.segGapMax || Number(saved.segGapMax) === 1400) s.segGapMax = 2200;
+      s.settingsVersion = 2;
+    }
+    s.segGapMin = clamp(parseInt(s.segGapMin, 10) || 900, 150, 8000);
+    s.segGapMax = clamp(parseInt(s.segGapMax, 10) || 2200, 200, 10000);
+    if (s.segGapMax < s.segGapMin) s.segGapMax = s.segGapMin + 200;
     if (!Array.isArray(s.profiles) || !s.profiles.length) s.profiles = DEFAULT_SETTINGS.profiles.map((p) => Object.assign({}, p));
     s.profiles = s.profiles.map((p, i) => Object.assign({ id: 'p' + (i + 1), name: 'OpenAI兼容接口', baseUrl: '', apiKey: '', model: '' }, p));
     if (s.provider !== 'free' && !s.profiles.some((p) => p.id === s.provider)) s.provider = 'free';
@@ -357,9 +367,11 @@
           </label>
           <div class="qqh-hint" id="qqh-ai-status">待机</div>
           <div class="qqh-btns">
-            <button class="qqh-btn" id="qqh-btn-replynow">用最新消息生成一条</button>
+            <button class="qqh-btn primary" id="qqh-btn-replynow">用最新消息生成一条</button>
+            <button class="qqh-btn" id="qqh-btn-stopai">停止本轮</button>
             <button class="qqh-btn" id="qqh-btn-clearctx">清空上下文</button>
           </div>
+          <div class="qqh-hint">对方没回、最后几条是你发的也可以点上面按钮：会带上完整上下文，以你的身份接着补一句。你手动打字或发消息时会自动让 AI 让位，消息照常记入上下文。</div>
         </div>
 
         <details class="qqh-sec" id="qqh-sec-ai">
@@ -394,6 +406,8 @@
               <div class="qqh-field"><label>摘要后保留(字)</label><input id="qqh-keep" type="number" min="500" max="20000" step="500"></div>
               <div class="qqh-field"><label>合并连发延迟(ms)</label><input id="qqh-merge" type="number" min="300" max="5000" step="100"></div>
               <div class="qqh-field"><label>单条最长打字(ms)</label><input id="qqh-maxtype" type="number" min="300" max="5000" step="100"></div>
+              <div class="qqh-field"><label>多条间隔最小(ms)</label><input id="qqh-gapmin" type="number" min="150" max="8000" step="100"></div>
+              <div class="qqh-field"><label>多条间隔最大(ms)</label><input id="qqh-gapmax" type="number" min="200" max="10000" step="100"></div>
             </div>
             <label class="qqh-checkline"><input type="checkbox" id="qqh-summary"> 上下文过长时自动总结压缩</label>
             <div class="qqh-hint">修改会自动保存。OpenAI 兼容接口若因跨域失败，会自动尝试油猴请求通道。</div>
@@ -428,6 +442,8 @@
     ui.keep = shadow.getElementById('qqh-keep');
     ui.merge = shadow.getElementById('qqh-merge');
     ui.maxtype = shadow.getElementById('qqh-maxtype');
+    ui.gapmin = shadow.getElementById('qqh-gapmin');
+    ui.gapmax = shadow.getElementById('qqh-gapmax');
     ui.summary = shadow.getElementById('qqh-summary');
     ui.log = shadow.getElementById('qqh-log');
 
@@ -453,8 +469,13 @@
     });
     ui.autoAI.addEventListener('change', () => {
       settings.autoAI = !!ui.autoAI.checked; saveSettingsNow();
-      if (!settings.autoAI) { interruptAI('off'); pendingIncoming = []; clearDebounce(); statusNote.ai = '已关闭'; }
-      else { statusNote.ai = '已开启'; log('开启 AI 接管聊天'); }
+      if (!settings.autoAI) { interruptAI('off'); pendingIncoming = []; clearDebounce(); interruptedRemainder = ''; statusNote.ai = '已关闭'; }
+      else {
+        // 重新接管前，把之前用户手动发送/对方发来的历史消息全部同步进上下文
+        syncMessages(false);
+        statusNote.ai = '已开启';
+        log('开启 AI 接管聊天（已并入当前上下文 ' + ctx.messages.length + ' 条' + (ctx.summary ? ' + 摘要' : '') + '，含你手动发的消息）');
+      }
     });
 
     shadow.getElementById('qqh-btn-start').addEventListener('click', () => {
@@ -463,16 +484,22 @@
       statusNote.match = '手动开始匹配…'; startMatchNow();
     });
     shadow.getElementById('qqh-btn-disconnect').addEventListener('click', () => {
-      interruptAI('manual-disconnect'); clearDebounce(); pendingIncoming = [];
+      interruptAI('manual-disconnect'); clearDebounce(); pendingIncoming = []; interruptedRemainder = '';
       statusNote.match = '正在断开当前对话…';
       doDisconnect().catch((e) => log('断开失败: ' + e, 'err'));
     });
+    shadow.getElementById('qqh-btn-stopai').addEventListener('click', () => {
+      manualTakeover('stop-button');
+    });
     shadow.getElementById('qqh-btn-replynow').addEventListener('click', () => {
-      const list = getMessageList();
-      const lastIn = [...list].reverse().find((m) => !m.isSelf);
-      if (!lastIn) { log('当前没有说话对象发来的消息', 'warn'); return; }
-      if (!interruptedRemainder) interruptedRemainder = '';
-      log('手动触发 AI 回复');
+      if (!ctx.key) { log('当前不在会话中', 'warn'); return; }
+      // 先把最新的消息（包括自己刚发出的多条）同步进上下文
+      syncMessages(false);
+      if (!ctx.messages.length) { log('当前没有可参考的聊天记录', 'warn'); return; }
+      if (activeRun) interruptAI('manual-retrigger', { keepInput: true });
+      clearDebounce(); pendingIncoming = []; interruptedRemainder = '';
+      const lastMsg = ctx.messages[ctx.messages.length - 1];
+      log('手动触发 AI（携带上下文 ' + ctx.messages.length + ' 条' + (ctx.summary ? ' + 摘要' : '') + '，最新一条来自' + (lastMsg.role === 'user' ? '对方' : '自己') + '）');
       runAIReply(true);
     });
     shadow.getElementById('qqh-btn-clearctx').addEventListener('click', () => {
@@ -520,12 +547,22 @@
     ui.persona.addEventListener('input', () => { settings.persona = ui.persona.value; saveSettings(); });
     ui.split.addEventListener('change', () => { settings.splitEnabled = !!ui.split.checked; saveSettings(); });
     ui.summary.addEventListener('change', () => { settings.summaryEnabled = !!ui.summary.checked; saveSettings(); });
-    [['maxseg', 'maxSegments'], ['timeout', 'replyTimeoutSec'], ['ctxmax', 'contextMaxChars'], ['keep', 'keepRecentChars'], ['merge', 'mergeDelayMs'], ['maxtype', 'maxTypeMs']].forEach(([id, key]) => {
+    [['maxseg', 'maxSegments'], ['timeout', 'replyTimeoutSec'], ['ctxmax', 'contextMaxChars'], ['keep', 'keepRecentChars'], ['merge', 'mergeDelayMs'], ['maxtype', 'maxTypeMs'], ['gapmin', 'segGapMin'], ['gapmax', 'segGapMax']].forEach(([id, key]) => {
       const el = ui[id];
       el.addEventListener('input', () => {
         const v = parseInt(el.value, 10);
         if (!isNaN(v)) { settings[key] = v; saveSettings(); }
       });
+    });
+    ui.gapmin.addEventListener('change', () => {
+      settings.segGapMin = clamp(parseInt(settings.segGapMin, 10) || 900, 150, 8000);
+      if (settings.segGapMax < settings.segGapMin) { settings.segGapMax = settings.segGapMin + 200; ui.gapmax.value = settings.segGapMax; }
+      ui.gapmin.value = settings.segGapMin; saveSettings();
+    });
+    ui.gapmax.addEventListener('change', () => {
+      settings.segGapMax = clamp(parseInt(settings.segGapMax, 10) || 2200, 200, 10000);
+      if (settings.segGapMax < settings.segGapMin) { settings.segGapMax = settings.segGapMin + 200; ui.gapmax.value = settings.segGapMax; }
+      saveSettings();
     });
 
     syncFormFromSettings();
@@ -575,6 +612,8 @@
     ui.keep.value = settings.keepRecentChars;
     ui.merge.value = settings.mergeDelayMs;
     ui.maxtype.value = settings.maxTypeMs;
+    ui.gapmin.value = settings.segGapMin;
+    ui.gapmax.value = settings.segGapMax;
   }
   function renderLogs() {
     if (!ui.log) return;
@@ -757,8 +796,49 @@
   let msgSeq = 0;
   let ctx = { key: '', messages: [], summary: '' };
   let lastSelfMsgText = '';
+  let aiSendExpectations = []; // 记录 AI 即将发出的分片，用于区分「AI 发送」与「用户手动发送」
 
   function clearDebounce() { if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; } }
+
+  function normSendText(s) { return String(s || '').replace(/\s+/g, '').trim(); }
+  function expectAiSend(text) {
+    aiSendExpectations.push({ text: String(text || '').trim(), norm: normSendText(text), ts: Date.now() });
+    const now = Date.now();
+    aiSendExpectations = aiSendExpectations.filter((e) => now - e.ts < 25000).slice(-20);
+  }
+  function consumeAiSend(text) {
+    const now = Date.now();
+    aiSendExpectations = aiSendExpectations.filter((e) => now - e.ts < 25000);
+    const t = String(text || '').trim();
+    const tn = normSendText(t);
+    const i = aiSendExpectations.findIndex((e) => e.text === t || (tn && e.norm === tn));
+    if (i >= 0) { aiSendExpectations.splice(i, 1); return true; }
+    return false;
+  }
+
+  // 用户手动接管：停止当前 AI 生成/发送，取消排队与防抖，但保留上下文
+  function manualTakeover(reason, opts) {
+    const busy = !!activeRun || !!debounceTimer || pendingIncoming.length > 0;
+    if (activeRun) interruptAI(reason || 'user-takeover', opts);
+    clearDebounce();
+    pendingIncoming = [];
+    interruptedRemainder = '';
+    if (busy) {
+      statusNote.ai = '已由你手动接管';
+      log('你已手动接管本轮（' + (reason || 'takeover') + '），之前消息仍在上下文中', 'info');
+    }
+    return busy;
+  }
+
+  // 检测到非 AI 发送的自消息（用户手打/手动发送）
+  function handleManualSelfMessage(text) {
+    const busy = !!activeRun || !!debounceTimer || pendingIncoming.length > 0;
+    if (busy) {
+      manualTakeover('user-message', { keepInput: true });
+    } else if (settings.autoAI) {
+      statusNote.ai = '你已手动发言 · 上下文已记录';
+    }
+  }
 
   function loadSavedSummary(key) {
     try {
@@ -778,6 +858,7 @@
     pendingIncoming = [];
     processedIds = new Set();
     interruptedRemainder = '';
+    aiSendExpectations = [];
     currentConvKey = newKey || '';
     ctx = { key: currentConvKey, messages: [], summary: currentConvKey ? loadSavedSummary(currentConvKey) : '' };
     msgSeq = 0;
@@ -839,10 +920,15 @@
         continue;
       }
       addToCtx(m.isSelf ? 'assistant' : 'user', text);
-      if (!m.isSelf) {
-        if (silent) continue;
-        onIncoming(text);
+      if (m.isSelf) {
+        if (!silent) {
+          const fromAI = consumeAiSend(text);
+          if (!fromAI) handleManualSelfMessage(text);
+        }
+        continue;
       }
+      if (silent) continue;
+      onIncoming(text);
     }
   }
 
@@ -893,9 +979,11 @@
     statusNote.ai = '收到新消息，准备回复…';
   }
 
-  function interruptAI(reason) {
+  function interruptAI(reason, opts) {
     const run = activeRun;
     if (!run) return;
+    const keepInput = !!(opts && opts.keepInput);
+    run.keepInput = keepInput;
     run.interrupted = true;
     runSeq++;
     activeRun = null;
@@ -903,16 +991,21 @@
     if (run.phase === 'generating') {
       const partialRaw = run.partial || '';
       const partial = cleanReplyText(partialRaw);
-      if (partial && !isServiceError(partialRaw) && !isServiceError(partial) && !looksLikeNoticePrefix(partialRaw)) {
+      if (!keepInput && partial && !isServiceError(partialRaw) && !isServiceError(partial) && !looksLikeNoticePrefix(partialRaw)) {
         interruptedRemainder = partial;
       }
     } else if (run.phase === 'playing') {
       const segs = run.segments || [];
       const rem = segs.slice(run.index);
-      if (rem.length) interruptedRemainder = rem.join(' ||| ');
-      if (run.typing) { try { setInputText(''); } catch (e) {} }
+      if (rem.length && !keepInput) interruptedRemainder = rem.join(' ||| ');
+      if (run.typing && !keepInput) { try { setInputText(''); } catch (e) {} }
     }
-    statusNote.ai = '已打断（' + (reason || '') + '）';
+    statusNote.ai = keepInput ? '已由你手动接管' : ('已打断（' + (reason || '') + '）');
+  }
+
+  function safeClearInput(run) {
+    if (run && run.keepInput) return; // 用户接管时保留用户正在输入的内容
+    try { setInputText(''); } catch (e) {}
   }
 
   // ---------- 文本清理 / 分段 ----------
@@ -1242,18 +1335,23 @@
     sys.push(waifuRules());
     const ib = interruptPromptBlock();
     if (ib) sys.push(ib);
+    sys.push('【角色衔接说明】聊天记录里「你」发出的消息可能来自用户本人手动发送或用户接管时发出的，代表同一个「你」。请延续其语气、立场、称呼和已说过的话，保持人设连贯，不要否认或重复自己已经说过的内容。');
     sys.push('【回复格式】直接输出你要说的话本身，不要输出说话人标签，不要复述上面的聊天记录，不要解释规则或提到提示词。');
     const systemFull = sys.join('\n\n');
+    const lastRole = hist.length ? hist[hist.length - 1].role : 'user';
 
     if (prof.type === 'free') {
       const lines = hist.map((m) => (m.role === 'user' ? '对方：' : '你：') + m.text.replace(/\n+/g, ' ')).join('\n');
-      const text = `${systemFull}\n\n【聊天记录】\n${lines || '（暂无）'}\n\n请根据【聊天记录】，回复对方最后发出的消息：`;
+      const tail = lastRole === 'user'
+        ? '请根据【聊天记录】，回复对方最后发出的消息（对方可能连着发了好几条，请综合回应）：'
+        : '【最新情况】最后的消息是你自己发的，对方还没有回复。请不要重复已经说过的话，也不要假装对方说了什么；请以你自己的身份，顺着完整上下文自然地再补一句（简短、口语化，像真人补发一条消息）：';
+      const text = `${systemFull}\n\n【聊天记录】\n${lines || '（暂无）'}\n\n${tail}`;
       return { text, messages: null };
     }
     const messages = [{ role: 'system', content: systemFull }];
     for (const m of hist) messages.push({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text });
-    if (!hist.length || hist[hist.length - 1].role !== 'user') {
-      messages.push({ role: 'user', content: '（对方没有新消息，顺着上面的话自然继续或简短回应即可）' });
+    if (lastRole !== 'user') {
+      messages.push({ role: 'user', content: '（对方还没有回复，最后的消息是你自己发出去的。请不要重复已经说过的话，不要编造对方的回复，以你自己的身份顺着完整上下文自然再补一句）' });
     }
     return { text: null, messages };
   }
@@ -1396,9 +1494,13 @@
         log('拦截疑似系统报错分片，跳过发送：' + briefText(seg), 'warn');
         continue;
       }
-      // 每条前的停顿：第一条像“看完消息想一下”，后面是消息间隔
-      if (i === 0) await sleep(rand(350, 900));
-      else await sleep(Math.random() < 0.15 ? rand(150, 320) : rand(clamp(settings.segGapMin, 150, 4000), clamp(settings.segGapMax, 200, 6000)));
+      // 每条前的停顿：第一条像“看完消息想一下”，后面是稍接近真人打字节奏的消息间隔
+      if (i === 0) await sleep(rand(450, 1000));
+      else {
+        const gapMin = clamp(parseInt(settings.segGapMin, 10) || 900, 150, 8000);
+        const gapMax = Math.max(gapMin + 50, clamp(parseInt(settings.segGapMax, 10) || 2200, 200, 10000));
+        await sleep(Math.random() < 0.12 ? rand(500, 850) : rand(gapMin, gapMax));
+      }
       if (activeRun !== run || run.interrupted) return;
 
       // 发“正在输入”状态（站点自带能力）
@@ -1408,14 +1510,15 @@
       statusNote.ai = `正在输入 (${i + 1}/${segs.length})…`;
       const ok = await typeIntoSegment(seg, run);
       run.typing = false;
-      if (activeRun !== run || run.interrupted) { try { setInputText(''); } catch (e) {} return; }
+      if (activeRun !== run || run.interrupted) { safeClearInput(run); return; }
       if (!ok) { log('输入框不存在或输入中断', 'err'); return; }
 
       await sleep(rand(100, 320));
-      if (activeRun !== run || run.interrupted) { try { setInputText(''); } catch (e) {} return; }
+      if (activeRun !== run || run.interrupted) { safeClearInput(run); return; }
 
       const stillThere = currentInputText().length > 0;
       let sent = false;
+      expectAiSend(seg); // 登记本次 AI 发送，供 syncMessages 区分 AI 与用户手动消息
       if (stillThere) sent = clickSend();
       if (!sent) {
         try {
@@ -1423,7 +1526,7 @@
           if (s && typeof s.sendTextMessage === 'function') { s.sendTextMessage(seg); sent = true; }
         } catch (e) {}
       }
-      if (!sent) { log('发送失败：找不到发送按钮', 'err'); try { setInputText(''); } catch (e) {} return; }
+      if (!sent) { log('发送失败：找不到发送按钮', 'err'); safeClearInput(run); return; }
       log('发送 ' + (i + 1) + '/' + segs.length + '：' + seg.slice(0, 26), 'ok');
       statusNote.ai = `发送中 ${i + 1}/${segs.length}`;
 
@@ -1446,7 +1549,7 @@
     const myToken = ++runSeq;
     const AC = W.AbortController || AbortController;
     const ctrl = new AC();
-    const run = { token: myToken, ctrl, phase: 'generating', partial: '', segments: [], index: 0, typing: false, interrupted: false, timedOut: false };
+    const run = { token: myToken, ctrl, phase: 'generating', partial: '', segments: [], index: 0, typing: false, interrupted: false, timedOut: false, keepInput: false };
     activeRun = run;
     statusNote.ai = '思考中…';
     const timeoutSec = clamp(parseInt(settings.replyTimeoutSec, 10) || 90, 15, 300);
@@ -1462,7 +1565,11 @@
       // 2) 构建 prompt 并请求
       const promptData = buildPromptData();
       interruptedRemainder = '';
-      log('请求 AI…');
+      {
+        const _hist = mergedHistory();
+        const _lastRole = _hist.length ? _hist[_hist.length - 1].role : 'none';
+        log('请求 AI…（携带上下文 ' + ctx.messages.length + ' 条' + (ctx.summary ? ' + 摘要' : '') + '，实际送入 ' + _hist.length + ' 段，最新一段来自：' + (_lastRole === 'user' ? '对方' : '自己') + '）');
+      }
       // 公益接口偶发“系统通知/繁忙/限流/拦截”等报错文本：临时性错误重试，任何报错都绝不发给对方
       let rawFull = await callAI(promptData, ctrl.signal, (delta) => { run.partial = delta; });
       if (activeRun !== run || run.interrupted) return;
@@ -1612,6 +1719,22 @@
     setInterval(mainTick, 350);
     setTimeout(mainTick, 200);
 
+    // 用户手动输入监听：AI 正在生成/等待/打字时，一检测到真实用户输入就立即让位，并保留用户已输入的内容
+    let lastTypeTakeoverAt = 0;
+    D.addEventListener('input', (e) => {
+      try {
+        if (!e.isTrusted) return; // 忽略脚本模拟触发（AI 打字）的 input 事件
+        const t = e.target;
+        if (!t || !t.classList || !t.classList.contains('custom_rich_input')) return;
+        const busy = !!activeRun || !!debounceTimer || pendingIncoming.length > 0;
+        if (!busy) return;
+        const now = Date.now();
+        if (now - lastTypeTakeoverAt < 400) return;
+        lastTypeTakeoverAt = now;
+        manualTakeover('user-typing', { keepInput: true });
+      } catch (err) {}
+    }, true);
+
     // 调试接口
     try {
       W.__QQH__ = {
@@ -1622,8 +1745,13 @@
         get activeRun() { return activeRun ? { phase: activeRun.phase, index: activeRun.index, segments: activeRun.segments, partialLen: (activeRun.partial || '').length } : null; },
         get statusNote() { return statusNote; },
         get logs() { return logs.slice(); },
+        get aiSendExpectations() { return aiSendExpectations.slice(); },
         runReplyNow: (force) => runAIReply(force !== false),
         simulateIncoming: (text) => { addToCtx('user', text); onIncoming(text); },
+        simulateManualSelf: (text) => { addToCtx('assistant', text); handleManualSelfMessage(text); },
+        syncMessages: (silent) => syncMessages(!!silent),
+        manualTakeover: (reason, opts) => manualTakeover(reason, opts),
+        buildPromptData: () => buildPromptData(),
         forceDisconnect: () => doDisconnect(),
         startMatchNow,
         clearContext: () => { ctx.messages = []; ctx.summary = ''; interruptedRemainder = ''; try { W.localStorage.removeItem(CTX_KEY); } catch (e) {} },
