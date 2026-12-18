@@ -145,14 +145,27 @@
   function filterAd(text) {
     let s = String(text == null ? '' : text);
     s = s.replace(/<\s*br\s*\/?\s*>/gi, '\n');
-    s = s.replace(/欢迎大家?使用\s*公益站[\s\S]{0,80}?(?:wxgpt@qq\.com|站长合作邮箱)[^\n]*/gi, '');
-    s = s.replace(/欢迎使用\s*公益站[\s\S]{0,80}?/gi, '');
-    s = s.replace(/公益站[\s\S]{0,30}?站长合作邮箱[：:]?[\s\S]{0,40}/gi, '');
-    s = s.replace(/站长合作邮箱[：:]\s*[\w.+-]+@[\w.-]+\s*/gi, '');
+    s = s.replace(/<\/?[a-z][^>]*>/gi, '');
+    // 整行/跨行广告（兼容“欢迎使用 公益站! 站长合作邮箱：wxgpt@qq.com”及其换行拆分形式）
+    s = s.replace(/[^\n]*欢迎(?:大家|您)?使用\s*公益站[\s\S]{0,160}?(?:wxgpt@qq\.com|站长合作邮箱)[^\n]*/gi, '');
+    s = s.replace(/[^\n]*站长合作邮箱[：:]?\s*[\w.+-]+@[\w.-]+[^\n]*/gi, '');
+    s = s.replace(/[^\n]*公益站[^\n]*(?:wxgpt|站长)[^\n]*/gi, '');
     s = s.replace(/https?:\/\/wxgpt\.qq\.com\s*/gi, '');
-    s = s.replace(/<(?:br|hr)\s*\/?>/gi, '\n');
+    s = s.replace(/wxgpt@qq\.com\s*/gi, '');
+    // 广告被切掉后残留的纯标点行 / 前置符号
+    s = s.replace(/^[ \t]*[!！,，。.、;；:：>＞\-—]+[ \t]*$/gm, '');
+    s = s.replace(/^[>＞!！]\s+(?=\S)/, '');
     s = s.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
     return s.trim();
+  }
+
+  // 公益接口偶尔返回“【系统通知】：AI 接口暂时繁忙（503）…”之类的报错文本，绝不能当回复发给对方
+  function isBusyResponse(t) {
+    const s = String(t || '');
+    if (!s) return false;
+    if (/【系统通知】/.test(s) && /(繁忙|503|502|504|稍后|重试|失败)/.test(s)) return true;
+    if (s.length < 240 && /(接口暂时繁忙|请稍后重新提问|服务(?:器)?繁忙|系统繁忙|请求过于频繁|rate\s*limit|overloaded|too many requests)/i.test(s)) return true;
+    return false;
   }
 
   // ============================================================
@@ -832,7 +845,7 @@
     try { if (run.ctrl && run.ctrl.abort) run.ctrl.abort(); } catch (e) {}
     if (run.phase === 'generating') {
       const partial = cleanReplyText(run.partial || '');
-      if (partial) interruptedRemainder = partial;
+      if (partial && !isBusyResponse(run.partial || '')) interruptedRemainder = partial;
     } else if (run.phase === 'playing') {
       const segs = run.segments || [];
       const rem = segs.slice(run.index);
@@ -1381,9 +1394,31 @@
       const promptData = buildPromptData();
       interruptedRemainder = '';
       log('请求 AI…');
-      let full = await callAI(promptData, ctrl.signal, (delta) => { run.partial = delta; });
+      let rawFull = await callAI(promptData, ctrl.signal, (delta) => { run.partial = delta; });
       if (activeRun !== run || run.interrupted) return;
-      full = cleanReplyText(full);
+
+      // 公益接口偶发“繁忙/503”提示文本：重试，仍失败则放弃发送（绝不把报错发给对方）
+      let busyTries = 0;
+      while (isBusyResponse(rawFull) && busyTries < 2) {
+        busyTries++;
+        log('AI 接口返回繁忙/报错，' + (busyTries === 1 ? '稍后重试' : '再次重试') + ' (' + busyTries + '/2)…', 'warn');
+        await sleep(rand(1600, 2800));
+        if (activeRun !== run || run.interrupted) return;
+        run.partial = '';
+        rawFull = await callAI(promptData, ctrl.signal, (delta) => { run.partial = delta; });
+        if (activeRun !== run || run.interrupted) return;
+      }
+      if (isBusyResponse(rawFull)) {
+        log('AI 接口仍然繁忙，已跳过本次回复（未发送报错文本）', 'warn');
+        statusNote.ai = '接口繁忙，已跳过本次回复';
+        activeRun = null;
+        if (pendingIncoming.length && !debounceTimer) {
+          debounceTimer = setTimeout(() => { debounceTimer = null; runAIReply(); }, 3000);
+        }
+        return;
+      }
+
+      let full = cleanReplyText(rawFull);
       if (!full) { log('AI 返回为空（可能被过滤）', 'warn'); statusNote.ai = '回复为空'; activeRun = null; return; }
       const segs = splitReply(full);
       if (!segs.length) { log('AI 回复分段后为空', 'warn'); activeRun = null; return; }
