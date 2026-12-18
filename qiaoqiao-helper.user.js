@@ -160,7 +160,7 @@
   // ============================================================
   let shadow = null;
   const ui = {};
-  let panelCollapsed = false;
+  let panelCollapsed = true;
   let statusNote = { match: '未开启', ai: '待机' };
   let uiTick = 0;
 
