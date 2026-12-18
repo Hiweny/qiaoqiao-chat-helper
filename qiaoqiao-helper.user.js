@@ -633,6 +633,10 @@
         const ok = d.querySelector('.van-dialog__confirm') || [...d.querySelectorAll('button')].find((b) => /确定|确认|刷新|重试/.test(b.innerText || ''));
         if (ok) { log('处理站点弹窗：' + t.split('\n')[0].slice(0, 18), 'warn'); ok.click(); return true; }
       }
+      if (/匹配不到合适|升级会员|开通会员|匹配不到/.test(t)) {
+        const cancel = [...d.querySelectorAll('button')].find((b) => /稍后再说|取消|关闭/.test(b.innerText || '')) || d.querySelector('.van-dialog__cancel');
+        if (cancel) { log('关闭会员推广弹窗', 'info'); cancel.click(); return true; }
+      }
     }
     return false;
   }
