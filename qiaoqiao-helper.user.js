@@ -1239,6 +1239,7 @@
       }
       log('上下文较长，正在压缩为摘要…');
       let full = await callAIWithSignal(promptData, signal, null);
+      if (isBusyResponse(full)) throw new Error('摘要接口繁忙');
       let summary = filterAd(full).replace(/^\s*【更新后的摘要】\s*/,'').trim();
       if (!summary) throw new Error('摘要为空');
       summary = summary.slice(0, 4000);
@@ -1547,6 +1548,7 @@
         clearContext: () => { ctx.messages = []; ctx.summary = ''; interruptedRemainder = ''; try { W.localStorage.removeItem(CTX_KEY); } catch (e) {} },
         splitReply,
         filterAd,
+        testSummary: () => maybeSummarize(),
         callAI: async (prompt) => {
           const p = activeProfile();
           if (p.type === 'free') return filterAd(await streamFree(prompt, undefined, null));
