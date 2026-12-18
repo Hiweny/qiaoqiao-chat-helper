@@ -167,6 +167,7 @@
   const PANEL_CSS = `
     :host { all: initial; }
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+    .qqh-fab, .qqh-panel { pointer-events: auto; }
     .qqh-fab {
       position: fixed; right: 16px; bottom: 18px; width: 52px; height: 52px; border-radius: 50%;
       background: linear-gradient(135deg, #02f397, #0bbf7a); color: #04231a; font-weight: 800; font-size: 20px;
@@ -240,10 +241,14 @@
     const el = D.createElement(tag);
     if (attrs) for (const k in attrs) {
       if (k === 'class') el.className = attrs[k];
+      else if (k === 'id') el.id = attrs[k];
       else if (k === 'text') el.textContent = attrs[k];
       else if (k === 'html') el.innerHTML = attrs[k];
-      else if (k.startsWith('data-')) el.setAttribute(k, attrs[k]);
-      else if (k === 'checked' || k === 'disabled' || k === 'open' || k === 'selected' || k === 'value') { try { el[k] = attrs[k]; } catch (e) {} if (k === 'value') el.setAttribute('value', attrs[k]); if (k === 'checked' && attrs[k]) el.setAttribute('checked', ''); }
+      else if (k === 'checked' || k === 'disabled' || k === 'open' || k === 'selected' || k === 'value') {
+        try { el[k] = attrs[k]; } catch (e) {}
+        if (k === 'value') el.setAttribute('value', attrs[k]);
+        if (k === 'checked' && attrs[k]) el.setAttribute('checked', '');
+      } else el.setAttribute(k, attrs[k]);
     }
     if (html) el.innerHTML = html;
     return el;
@@ -464,7 +469,7 @@
 
     syncFormFromSettings();
     renderLogs();
-    D.documentElement.appendChild(host);
+    (D.body || D.documentElement).appendChild(host);
   }
 
   function renderProviderOptions() {
