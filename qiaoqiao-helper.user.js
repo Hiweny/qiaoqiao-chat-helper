@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         悄悄聊天助手 · 自动匹配女生 + AI接管聊天
 // @namespace    https://github.com/Hiweny/qiaoqiao-chat-helper
-// @version      1.0.0
+// @version      1.0.1
 // @description  悄悄/迷迷匿名聊天助手：自动匹配并跳过男生直到匹配到女生；可配置公益免费接口或任意 OpenAI 兼容接口的人设化 AI 接管聊天，支持多消息真人节奏分段发送、新消息打断重生成、上下文自动摘要、会话切换自动重置上下文。
 // @author       Hiweny
 // @match        https://www.qiaoqiao.chat/*
@@ -21,7 +21,7 @@
   // ============================================================
   // 常量与基础工具
   // ============================================================
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const FREE_URL = 'https://free-api.cnmwx.com/v1/completions';
   const API_BASE = 'https://www.mimiu.chat/api/';
   const SETTINGS_KEY = 'qqh_settings_v1';
@@ -159,13 +159,61 @@
     return s.trim();
   }
 
-  // 公益接口偶尔返回“【系统通知】：AI 接口暂时繁忙（503）…”之类的报错文本，绝不能当回复发给对方
-  function isBusyResponse(t) {
-    const s = String(t || '');
+  // ============================================================
+  // 公益接口报错拦截（防止「系统通知 / 接口繁忙 / 限流 / 内容拦截」漏进聊天消息）
+  // ============================================================
+  const SYS_NOTICE_RE = /【\s*(?:系统通知|系统消息|系统公告|系统提示|系统警告|系统错误|通知|公告|错误|警告|error|notice|system)\s*】|\[\s*(?:系统通知|系统消息|系统提示|notice|error|system)\s*\]|(?:^|\n)\s*(?:系统通知|系统提示|系统公告|系统消息|官方通知|站点通知|站长通知)\s*[:：]?/i;
+  const STRONG_ISSUE_RE = /(?:接口|服务|服务器|系统|AI|模型|线路|节点)\s*(?:暂时|当前|现在|有点|依然|仍然)?\s*(?:繁忙|拥挤|过载|不可用|异常|错误|故障|超时|开小差|维护中|升级中|限流|被限流)|请\s*稍后\s*(?:再试|重试|重新提问|再来)|请求(?:过于)?频繁|提问(?:过于)?频繁|操作(?:过于)?频繁|对话(?:过于)?频繁|次数(?:已|已用)?(?:用完|用尽|达到上限|超限)|今日(?:次数|额度)|额度(?:不足|用完|已用尽)|余额不足|内容(?:违规|敏感|不合规)|敏感词|无法回答|暂时无法回答|(?:使用|当前|在线)?(?:人数|用户)(?:过多|较多|已满)|排队人数|当前排队|正在排队|系统维护|正在维护|rate\s*limit|too\s*many\s*requests|overloaded|service\s*unavailable|internal\s*server\s*error|bad\s*gateway|gateway\s*timeout/i;
+  const NOTICE_START_RE = /^(?:[（(\[]?\s*)?(?:AI|接口|服务|服务器|系统|当前|今日|现在|抱歉|对不起|提示|注意|请求|操作|您|你|官方|站点|站长|请)/i;
+  const STRONG_TAIL_RE = /(?:请稍后|请重试|重新提问|次数|额度|敏感|违规|限流|人数过多|排队人数|维护|rate|overloaded|too many|unavailable|gateway|internal|\b(?:429|500|502|503|504)\b)/i;
+
+  // 去掉 HTML / 公益站广告 / 前置符号，得到用于识别报错的干净文本
+  function normalizeForDetect(text) {
+    let s = String(text == null ? '' : text);
+    s = s.replace(/<\s*br\s*\/?\s*>/gi, '\n').replace(/<\/?[a-z][^>]*>/gi, '');
+    s = s.replace(/[^\n]*欢迎(?:大家|您)?使用\s*公益站[\s\S]{0,160}?(?:wxgpt@qq\.com|站长合作邮箱)[^\n]*/gi, '');
+    s = s.replace(/[^\n]*站长合作邮箱[：:]?\s*[\w.+-]+@[\w.-]+[^\n]*/gi, '');
+    s = s.replace(/[^\n]*公益站[^\n]*(?:wxgpt|站长)[^\n]*/gi, '');
+    s = s.replace(/https?:\/\/wxgpt\.qq\.com\s*/gi, '').replace(/wxgpt@qq\.com\s*/gi, '');
+    s = s.replace(/^[\s>＞!！,，。.、;；:：\-—]+/, '').trim();
+    return s;
+  }
+
+  function isServiceError(text) {
+    const s = normalizeForDetect(text);
     if (!s) return false;
-    if (/【系统通知】/.test(s) && /(繁忙|503|502|504|稍后|重试|失败)/.test(s)) return true;
-    if (s.length < 240 && /(接口暂时繁忙|请稍后重新提问|服务(?:器)?繁忙|系统繁忙|请求过于频繁|rate\s*limit|overloaded|too many requests)/i.test(s)) return true;
+    // 1) 任何形式的「【系统通知】」「系统通知：」标记，无论后面写什么都拦截
+    if (SYS_NOTICE_RE.test(s)) return true;
+    // 2) 英文网关错误 / 状态码开头
+    if (/^(?:HTTP[\s/:]*)?(?:429|500|502|503|504)\b/i.test(s)) return true;
+    if (/^(?:error|too many requests|service unavailable|internal server error|bad gateway|gateway timeout)\b/i.test(s)) return true;
+    // 3) 方括号提示开头，如【接口提示】…【警告】…
+    if (/^【\s*(?:系统|通知|公告|提示|警告|错误|AI|接口|服务)[^】]{0,20}】/.test(s) && s.length <= 300) return true;
+    // 4) 短文案 + 典型服务异常/限流/拦截用语（避免误伤正常聊天里随口说的“好繁忙”）
+    if (s.length <= 300 && STRONG_ISSUE_RE.test(s) && !/[?？]\s*$/.test(s)) {
+      if (STRONG_TAIL_RE.test(s)) return true;
+      if (s.length <= 90 && NOTICE_START_RE.test(s) && !/我/.test(s)) return true;
+    }
     return false;
+  }
+
+  // 是否属于可重试的临时性错误（繁忙/限流/超时/5xx），内容拦截类不重试
+  function isTransientError(text) {
+    const s = normalizeForDetect(text);
+    return /(繁忙|拥挤|过载|稍后|重试|频繁|限流|超时|开小差|维护|不可用|拥挤|error|overloaded|timeout|rate\s*limit|too\s*many|\b(?:429|500|502|503|504)\b)/i.test(s);
+  }
+
+  // 流式输出到一半时，判断是不是“系统通知”的半截前缀（避免把半截报错存进打断内容）
+  function looksLikeNoticePrefix(text) {
+    const s = normalizeForDetect(text);
+    if (!s) return false;
+    if (/^[【\[（(]\s*(?:系统|通知|公告|提示|警告|错误|AI|接口|服务|error|notice)/i.test(s)) return true;
+    if (/^(?:系统|通知|公告|提示|警告|错误|AI\s*接口|接口|服务)/i.test(s) && s.length <= 48) return true;
+    return false;
+  }
+
+  function briefText(text) {
+    return normalizeForDetect(text).replace(/\s+/g, ' ').slice(0, 60);
   }
 
   // ============================================================
@@ -785,6 +833,11 @@
       processedIds = new Set(arr.slice(arr.length - 400));
     }
     for (const { m, text } of fresh) {
+      // 自己历史消息里若混入了旧版本漏发的系统报错文本，不纳入上下文，避免污染 AI
+      if (m.isSelf && isServiceError(text)) {
+        log('已忽略历史中的系统报错文本：' + briefText(text), 'warn');
+        continue;
+      }
       addToCtx(m.isSelf ? 'assistant' : 'user', text);
       if (!m.isSelf) {
         if (silent) continue;
@@ -848,8 +901,11 @@
     activeRun = null;
     try { if (run.ctrl && run.ctrl.abort) run.ctrl.abort(); } catch (e) {}
     if (run.phase === 'generating') {
-      const partial = cleanReplyText(run.partial || '');
-      if (partial && !isBusyResponse(run.partial || '')) interruptedRemainder = partial;
+      const partialRaw = run.partial || '';
+      const partial = cleanReplyText(partialRaw);
+      if (partial && !isServiceError(partialRaw) && !isServiceError(partial) && !looksLikeNoticePrefix(partialRaw)) {
+        interruptedRemainder = partial;
+      }
     } else if (run.phase === 'playing') {
       const segs = run.segments || [];
       const rem = segs.slice(run.index);
@@ -941,6 +997,8 @@
       if (carry) merged.push(carry);
       out = merged;
     }
+    // 兜底：任何像系统报错/通知的分片都不允许进入发送队列
+    out = out.filter((p) => p && !isServiceError(p));
     return out.slice(0, 8);
   }
 
@@ -1243,8 +1301,9 @@
       }
       log('上下文较长，正在压缩为摘要…');
       let full = await callAIWithSignal(promptData, signal, null);
-      if (isBusyResponse(full)) throw new Error('摘要接口繁忙');
+      if (isServiceError(full)) throw new Error('摘要接口返回报错: ' + briefText(full));
       let summary = filterAd(full).replace(/^\s*【更新后的摘要】\s*/,'').trim();
+      if (isServiceError(summary)) throw new Error('摘要内容疑似系统报错');
       if (!summary) throw new Error('摘要为空');
       summary = summary.slice(0, 4000);
       const keepIds = new Set(ctx.messages.slice(cut).map((m) => m.id));
@@ -1332,6 +1391,11 @@
       if (activeRun !== run || run.interrupted) return;
       run.index = i;
       const seg = segs[i];
+      // 最后一道防线：发送前再次校验，像系统报错/通知的分片直接丢弃
+      if (!seg || isServiceError(seg)) {
+        log('拦截疑似系统报错分片，跳过发送：' + briefText(seg), 'warn');
+        continue;
+      }
       // 每条前的停顿：第一条像“看完消息想一下”，后面是消息间隔
       if (i === 0) await sleep(rand(350, 900));
       else await sleep(Math.random() < 0.15 ? rand(150, 320) : rand(clamp(settings.segGapMin, 150, 4000), clamp(settings.segGapMax, 200, 6000)));
@@ -1399,23 +1463,28 @@
       const promptData = buildPromptData();
       interruptedRemainder = '';
       log('请求 AI…');
+      // 公益接口偶发“系统通知/繁忙/限流/拦截”等报错文本：临时性错误重试，任何报错都绝不发给对方
       let rawFull = await callAI(promptData, ctrl.signal, (delta) => { run.partial = delta; });
       if (activeRun !== run || run.interrupted) return;
 
-      // 公益接口偶发“繁忙/503”提示文本：重试，仍失败则放弃发送（绝不把报错发给对方）
-      let busyTries = 0;
-      while (isBusyResponse(rawFull) && busyTries < 2) {
-        busyTries++;
-        log('AI 接口返回繁忙/报错，' + (busyTries === 1 ? '稍后重试' : '再次重试') + ' (' + busyTries + '/2)…', 'warn');
-        await sleep(rand(1600, 2800));
+      let errTries = 0;
+      while (isServiceError(rawFull)) {
+        const brief = briefText(rawFull);
+        if (!isTransientError(rawFull) || errTries >= 3) {
+          log('AI 返回系统/错误提示，已拦截：' + brief, 'warn');
+          break;
+        }
+        errTries++;
+        log('AI 接口报错（已拦截，第 ' + errTries + '/3 次重试）：' + brief, 'warn');
+        await sleep(rand(1300 + errTries * 800, 2300 + errTries * 1100));
         if (activeRun !== run || run.interrupted) return;
         run.partial = '';
         rawFull = await callAI(promptData, ctrl.signal, (delta) => { run.partial = delta; });
         if (activeRun !== run || run.interrupted) return;
       }
-      if (isBusyResponse(rawFull)) {
-        log('AI 接口仍然繁忙，已跳过本次回复（未发送报错文本）', 'warn');
-        statusNote.ai = '接口繁忙，已跳过本次回复';
+      if (isServiceError(rawFull)) {
+        log('AI 接口仍返回错误提示，本次回复已放弃（未发送任何报错文本）：' + briefText(rawFull), 'warn');
+        statusNote.ai = '接口报错已拦截，未发送';
         activeRun = null;
         if (pendingIncoming.length && !debounceTimer) {
           debounceTimer = setTimeout(() => { debounceTimer = null; runAIReply(); }, 3000);
@@ -1424,9 +1493,15 @@
       }
 
       let full = cleanReplyText(rawFull);
+      if (isServiceError(full)) {
+        log('AI 回复清理后仍疑似系统报错，已拦截：' + briefText(full), 'warn');
+        statusNote.ai = '接口报错已拦截，未发送';
+        activeRun = null;
+        return;
+      }
       if (!full) { log('AI 返回为空（可能被过滤）', 'warn'); statusNote.ai = '回复为空'; activeRun = null; return; }
       const segs = splitReply(full);
-      if (!segs.length) { log('AI 回复分段后为空', 'warn'); activeRun = null; return; }
+      if (!segs.length) { log('AI 回复分段后为空（或全部为报错提示已拦截）', 'warn'); statusNote.ai = '回复已过滤'; activeRun = null; return; }
       log('AI 回复分段：' + segs.map((s) => s.length + '字').join(' + '), 'info');
       run.phase = 'playing';
       run.segments = segs;
@@ -1471,7 +1546,9 @@
         out = await callOpenAI(prof, { text: null, messages: [{ role: 'system', content: '你是一个测试助手，只回复四个字：连接成功' }, { role: 'user', content: '测试连接' }] }, ctrl.signal, null, 25000);
       }
       clearTimeout(to);
+      if (isServiceError(out)) { log('接口返回系统/错误提示（已拦截）：' + briefText(out), 'warn'); return; }
       out = filterAd(out).slice(0, 80);
+      if (isServiceError(out)) { log('接口返回系统/错误提示（已拦截）：' + briefText(out), 'warn'); return; }
       if (out) log('✓ 接口可用，返回：' + out, 'ok');
       else log('接口返回为空', 'warn');
     } catch (e) {
@@ -1552,6 +1629,9 @@
         clearContext: () => { ctx.messages = []; ctx.summary = ''; interruptedRemainder = ''; try { W.localStorage.removeItem(CTX_KEY); } catch (e) {} },
         splitReply,
         filterAd,
+        isServiceError,
+        isTransientError,
+        briefText,
         testSummary: () => maybeSummarize(),
         callAI: async (prompt) => {
           const p = activeProfile();
